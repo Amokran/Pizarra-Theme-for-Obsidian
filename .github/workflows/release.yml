@@ -1,0 +1,89 @@
+name: Release Obsidian theme
+
+on:
+  push:
+    tags:
+      - '[0-9]+.[0-9]+.[0-9]+'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: theme-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Validate theme and publish on tag push
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Validate metadata and prepare notes
+        shell: bash
+        run: |
+          node <<'NODE'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const assert = require('node:assert/strict');
+          const env = process.env;
+          const publishing = env.GITHUB_EVENT_NAME === 'push';
+          const read = file => fs.readFileSync(file, 'utf8').trim();
+          const json = file => JSON.parse(read(file));
+          const semver = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+
+          for (const file of ['manifest.json', 'theme.css']) {
+            assert(fs.lstatSync(file).isFile() && read(file), `Missing or empty ${file}`);
+          }
+          const { name, author, version, minAppVersion } = json('manifest.json');
+          assert(typeof name === 'string' && name.trim(), 'Missing theme name');
+          assert(typeof author === 'string' && author.trim(), 'Missing author');
+          assert.match(version, semver);
+          assert.match(minAppVersion, semver);
+          if (publishing) {
+            assert.equal(env.GITHUB_REF, 'refs/tags/' + version, 'Tag must match manifest.version');
+          }
+          if (fs.existsSync('package.json')) {
+            assert.equal(json('package.json').version, version, 'package.json version mismatch');
+          }
+          if (fs.existsSync('versions.json')) {
+            assert.equal(json('versions.json')[version], minAppVersion, 'versions.json mismatch');
+          }
+
+          let notes = `${name} ${version} requires Obsidian ${minAppVersion} or later.`;
+          if (fs.existsSync('CHANGELOG.md')) {
+            const sections = read('CHANGELOG.md').split(/^##[ \t]+/m).slice(1);
+            const matches = sections.filter(s => s.split(/\s/)[0] === version);
+            assert.equal(matches.length, 1, 'Expected one changelog section for ' + version);
+            const [heading, ...lines] = matches[0].split(/\r?\n/);
+            if (heading === version + ' (pending release)' && !publishing) {
+              console.log('::warning::Date the changelog before pushing the release tag.');
+            } else {
+              assert.match(heading, /^\S+ \(\d{4}-\d{2}-\d{2}\)$/, 'Expected ## x.y.z (YYYY-MM-DD)');
+            }
+            const body = lines.join('\n').trim();
+            assert(body, 'Empty changelog section');
+            const base = `${env.GITHUB_SERVER_URL}/${env.GITHUB_REPOSITORY}/blob/${version}/`;
+            notes += '\n\n' + body.replace(/\]\((?![a-z]+:|#|\/)([^)]+)\)/gi, `](${base}$1)`);
+          }
+          fs.writeFileSync(path.join(env.RUNNER_TEMP, 'release-notes.md'), notes + '\n');
+          console.log(`Validated ${name} ${version} for Obsidian ${minAppVersion}+`);
+          NODE
+
+      - name: Publish the tagged theme
+        if: github.event_name == 'push' && github.ref_type == 'tag' && github.event.created && !github.event.deleted
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          name=$(node -p "require('./manifest.json').name")
+          gh release create "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --title "$name $GITHUB_REF_NAME" \
+            --notes-file "$RUNNER_TEMP/release-notes.md" \
+            manifest.json theme.css
